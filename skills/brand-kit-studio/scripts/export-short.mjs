@@ -1,0 +1,208 @@
+#!/usr/bin/env node
+/**
+ * Cross-platform Brand Kit Launch Short / Reel Exporter (1080x1920, 30fps, H.264 MP4).
+ * Drives a single local headless Chromium instance via DevTools Protocol (CDP) using
+ * Node 22's built-in WebSocket (zero npm deps), stepping window.__setTime(t) frame-by-frame
+ * and piping frames directly into ffmpeg.
+ *
+ * Usage:
+ *   node export-short.mjs <input.html> <output.mp4> [fps=30] [--width=540] [--height=960] [--scale=2] [--audio=<file>]
+ *
+ * Exit code 2 indicates an optional runtime prerequisite (ffmpeg or Node 22+ WebSocket) is missing.
+ */
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { findBinary, findChromium, formatBytes, openChromiumPage, relDisplay } from './lib/browser.mjs';
+
+const rawArgs = process.argv.slice(2);
+const positional = [];
+let width = 540;
+let height = 960;
+let scale = 2;
+let audioPath = null;
+
+for (const arg of rawArgs) {
+  if (arg === '-h' || arg === '--help') {
+    console.log(
+      'Usage: node export-short.mjs <input.html> <output.mp4> [fps=30] [--width=540] [--height=960] [--scale=2] [--audio=<file>]',
+    );
+    process.exit(0);
+  } else if (arg.startsWith('--width=')) {
+    width = Number(arg.slice('--width='.length));
+  } else if (arg.startsWith('--height=')) {
+    height = Number(arg.slice('--height='.length));
+  } else if (arg.startsWith('--scale=')) {
+    scale = Number(arg.slice('--scale='.length));
+  } else if (arg.startsWith('--audio=')) {
+    audioPath = path.resolve(arg.slice('--audio='.length));
+  } else {
+    positional.push(arg);
+  }
+}
+
+const [inputArg, outputArg, fpsArg] = positional;
+if (!inputArg || !outputArg) {
+  console.error('Usage: node export-short.mjs <input.html> <output.mp4> [fps=30] [--audio=<file>]');
+  process.exit(1);
+}
+
+const fps = fpsArg ? Number(fpsArg) : 30;
+if (!Number.isFinite(fps) || fps <= 0 || fps > 60) {
+  console.error(`Invalid fps: ${fpsArg}`);
+  process.exit(1);
+}
+
+const outW = Math.round(width * scale);
+const outH = Math.round(height * scale);
+if (!Number.isFinite(outW) || !Number.isFinite(outH) || outW <= 0 || outH <= 0 || outW % 2 !== 0 || outH % 2 !== 0) {
+  console.error(`Output dimensions (${outW}x${outH}) must be positive even integers for H.264 yuv420p.`);
+  process.exit(1);
+}
+
+if (typeof WebSocket !== 'function') {
+  console.error(
+    `Launch Short MP4 export requires Node.js 22+ (built-in WebSocket). Current runtime: ${process.version}.`,
+  );
+  process.exit(2);
+}
+
+const ffmpegBin = findBinary('ffmpeg', 'FFMPEG_PATH');
+if (!ffmpegBin) {
+  console.error('Launch Short MP4 export skipped: ffmpeg was not found on this machine.');
+  console.error('Install ffmpeg to enable deterministic 1080x1920 MP4 rendering:');
+  console.error('  macOS:   brew install ffmpeg');
+  console.error('  Windows: winget install Gyan.FFmpeg');
+  console.error('  Linux:   sudo apt install ffmpeg');
+  console.error('Or set FFMPEG_PATH to an existing ffmpeg binary.');
+  process.exit(2);
+}
+
+const inputPath = path.resolve(inputArg);
+const outputPath = path.resolve(outputArg);
+if (!fs.existsSync(inputPath)) {
+  console.error(`Input file not found: ${inputPath}`);
+  process.exit(1);
+}
+if (audioPath && !fs.existsSync(audioPath)) {
+  console.error(`Audio file not found: ${audioPath}`);
+  process.exit(1);
+}
+
+let chromeBin;
+try {
+  chromeBin = findChromium();
+} catch (err) {
+  console.error(err.message);
+  process.exit(1);
+}
+
+fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+
+const session = await openChromiumPage(chromeBin, {
+  width,
+  height,
+  scale,
+  prefix: 'brand-kit-short-',
+});
+
+try {
+  const fileUrl = `${pathToFileURL(inputPath).href}?export=1`;
+  await session.navigateAndReady(fileUrl);
+
+  const evalMeta = await session.cdp.send('Runtime.evaluate', {
+    expression: `({
+      hasSetTime: typeof window.__setTime === 'function',
+      duration: Number(window.__SHORT_DURATION || 15)
+    })`,
+    returnByValue: true,
+  });
+
+  const meta = evalMeta.result?.value;
+  if (!meta?.hasSetTime) {
+    throw new Error('Input HTML must define window.__setTime(t) for deterministic frame export.');
+  }
+  const durationSec = Number(meta.duration);
+  if (!Number.isFinite(durationSec) || durationSec <= 0 || durationSec > 180) {
+    throw new Error(`Invalid window.__SHORT_DURATION: ${meta.duration} (expected 1–180 seconds)`);
+  }
+
+  const totalFrames = Math.ceil(durationSec * fps);
+  console.log(
+    `Rendering ${outW}x${outH} · ${durationSec}s @ ${fps}fps (${totalFrames} frames) -> ${relDisplay(outputPath)}`,
+  );
+
+  const ffArgs = [
+    '-y',
+    '-f', 'image2pipe',
+    '-vcodec', 'mjpeg',
+    '-r', String(fps),
+    '-i', '-',
+  ];
+
+  if (audioPath) {
+    ffArgs.push('-i', audioPath, '-af', 'apad', '-t', String(durationSec));
+  } else {
+    ffArgs.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100', '-t', String(durationSec));
+  }
+
+  ffArgs.push(
+    '-shortest',
+    '-c:v', 'libx264',
+    '-preset', 'medium',
+    '-crf', '17',
+    '-pix_fmt', 'yuv420p',
+    '-movflags', '+faststart',
+    '-c:a', 'aac',
+    '-b:a', '128k',
+    outputPath,
+  );
+
+  const ffmpeg = spawn(ffmpegBin, ffArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
+
+  let ffErr = '';
+  ffmpeg.stderr.on('data', (d) => {
+    ffErr += d.toString();
+  });
+
+  const ffExit = new Promise((resolve, reject) => {
+    ffmpeg.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg exited with code ${code}:\n${ffErr.slice(-1500)}`));
+    });
+  });
+
+  const startMs = Date.now();
+  for (let i = 0; i < totalFrames; i++) {
+    const t = +(i / fps).toFixed(4);
+    await session.cdp.send('Runtime.evaluate', {
+      expression: `window.__setTime(${t});`,
+      returnByValue: true,
+    });
+    const shot = await session.cdp.send('Page.captureScreenshot', {
+      format: 'jpeg',
+      quality: 95,
+      fromSurface: true,
+    });
+    const buf = Buffer.from(shot.data, 'base64');
+    if (!ffmpeg.stdin.write(buf)) {
+      await new Promise((r) => ffmpeg.stdin.once('drain', r));
+    }
+    if ((i + 1) % 150 === 0 || i === totalFrames - 1) {
+      const pct = Math.round(((i + 1) / totalFrames) * 100);
+      const elapsed = ((Date.now() - startMs) / 1000).toFixed(1);
+      console.log(`  Progress: ${pct}% (${i + 1}/${totalFrames} frames, ${elapsed}s)`);
+    }
+  }
+
+  ffmpeg.stdin.end();
+  await ffExit;
+
+  const stat = fs.statSync(outputPath);
+  console.log(`Done! Exported ${relDisplay(outputPath)} (${outW}x${outH}, ${durationSec}s, ${formatBytes(stat.size)})`);
+} finally {
+  await session.close();
+}
+
+process.exit(0);

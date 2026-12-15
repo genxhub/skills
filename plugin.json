@@ -1,0 +1,22 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "genx-pro-skills",
+  "version": "0.1.0",
+  "description": "Official outcome-driven Agent Skills from GenX Pro for brand creation, website optimization, and creative production.",
+  "author": {
+    "name": "GenX Pro",
+    "url": "https://genx.pro"
+  },
+  "homepage": "https://genx.pro",
+  "repository": "https://github.com/genxhub/skills",
+  "license": "MIT",
+  "keywords": [
+    "genx-pro",
+    "agent-skills",
+    "brand-kit",
+    "brand-book",
+    "social-banners",
+    "design-system",
+    "marketing"
+  ]
+}
