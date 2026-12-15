@@ -23,6 +23,8 @@ import {
   readPngDimensions,
   relDisplay,
   safeOutputPath,
+  withAtomicOutputFile,
+  writeFileAtomically,
 } from './lib/browser.mjs';
 
 const rawArgs = process.argv.slice(2);
@@ -75,6 +77,7 @@ if (!fs.existsSync(inputPath)) {
   process.exit(1);
 }
 
+fs.mkdirSync(outDir, { recursive: true });
 let pdfPath;
 try {
   pdfPath = safeOutputPath(outDir, pdfName, '.pdf');
@@ -99,7 +102,6 @@ try {
   process.exit(1);
 }
 
-fs.mkdirSync(outDir, { recursive: true });
 const fileUrl = pathToFileURL(inputPath).href;
 const expectedW = Math.round(width * scale);
 const expectedH = Math.round(height * scale);
@@ -115,9 +117,10 @@ if (typeof WebSocket === 'function') {
   try {
     for (let i = 1; i <= slideCount; i++) {
       const num = String(i).padStart(2, '0');
-      const outPng = path.join(outDir, `slide-${num}.png`);
+      const slideFilename = `slide-${num}.png`;
       await session.navigateAndReady(`${fileUrl}?export=${i}`);
-      await session.capturePng(outPng);
+      const pngBuf = await session.capturePngBuffer();
+      const outPng = writeFileAtomically(outDir, slideFilename, pngBuf, '.png');
       const info = readPngDimensions(outPng);
       if (info.width !== expectedW || info.height !== expectedH) {
         throw new Error(
@@ -135,23 +138,25 @@ if (typeof WebSocket === 'function') {
   try {
     for (let i = 1; i <= slideCount; i++) {
       const num = String(i).padStart(2, '0');
-      const outPng = path.join(outDir, `slide-${num}.png`);
-      execFileSync(
-        chromeBin,
-        [
-          '--headless=new',
-          `--user-data-dir=${profile.dir}`,
-          '--disable-gpu',
-          '--hide-scrollbars',
-          '--no-first-run',
-          '--no-default-browser-check',
-          `--window-size=${width},${height}`,
-          `--force-device-scale-factor=${scale}`,
-          `--screenshot=${outPng}`,
-          `${fileUrl}?export=${i}`,
-        ],
-        { stdio: 'pipe' },
-      );
+      const slideFilename = `slide-${num}.png`;
+      const outPng = await withAtomicOutputFile(outDir, slideFilename, '.png', (tmpPng) => {
+        execFileSync(
+          chromeBin,
+          [
+            '--headless=new',
+            `--user-data-dir=${profile.dir}`,
+            '--disable-gpu',
+            '--hide-scrollbars',
+            '--no-first-run',
+            '--no-default-browser-check',
+            `--window-size=${width},${height}`,
+            `--force-device-scale-factor=${scale}`,
+            `--screenshot=${tmpPng}`,
+            `${fileUrl}?export=${i}`,
+          ],
+          { stdio: 'pipe' },
+        );
+      });
       const info = readPngDimensions(outPng);
       if (info.width !== expectedW || info.height !== expectedH) {
         throw new Error(
@@ -220,10 +225,14 @@ if (pdfEngine === 'magick' && !magickBin) {
 }
 
 if (magickBin && pdfEngine !== 'chrome') {
-  execFileSync(magickBin, [...pngPaths, '-density', '150', pdfPath], { stdio: 'pipe' });
+  pdfPath = await withAtomicOutputFile(outDir, pdfName, '.pdf', (tmpPdf) => {
+    execFileSync(magickBin, [...pngPaths, '-density', '150', tmpPdf], { stdio: 'pipe' });
+  });
   usedEngine = 'magick';
 } else {
-  buildPdfWithChrome(pngPaths, pdfPath, expectedW, expectedH);
+  pdfPath = await withAtomicOutputFile(outDir, pdfName, '.pdf', (tmpPdf) => {
+    buildPdfWithChrome(pngPaths, tmpPdf, expectedW, expectedH);
+  });
   usedEngine = 'chrome';
 }
 

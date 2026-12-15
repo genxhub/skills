@@ -4,6 +4,7 @@
  * and a zero-dependency Chromium DevTools Protocol (CDP) session using Node 22+ WebSocket.
  */
 import { execFileSync, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -162,8 +163,27 @@ export function relDisplay(absPath) {
 }
 
 /**
+ * Reject existing symbolic links or directories at a target output file path.
+ */
+export function assertSafeDestinationFile(targetPath) {
+  let st;
+  try {
+    st = fs.lstatSync(targetPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return;
+    throw err;
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing to write to symbolic link destination: "${targetPath}".`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`Output destination is not a regular file: "${targetPath}".`);
+  }
+}
+
+/**
  * Resolve a bare output filename strictly inside outDir (blocks path traversal,
- * directory separators, null bytes, and unexpected file extensions).
+ * directory separators, null bytes, unexpected extensions, and symlink targets).
  */
 export function safeOutputPath(outDir, filename, expectedExt) {
   if (typeof filename !== 'string' || filename.trim().length === 0) {
@@ -180,11 +200,66 @@ export function safeOutputPath(outDir, filename, expectedExt) {
     throw new Error(`Invalid output filename "${filename}": expected "${expectedExt}" extension.`);
   }
   const resolvedDir = path.resolve(outDir);
-  const resolvedOut = path.resolve(resolvedDir, clean);
-  if (!resolvedOut.startsWith(resolvedDir + path.sep)) {
+  const canonicalDir = fs.existsSync(resolvedDir) ? fs.realpathSync(resolvedDir) : resolvedDir;
+  const resolvedOut = path.resolve(canonicalDir, clean);
+  if (!resolvedOut.startsWith(canonicalDir + path.sep)) {
     throw new Error(`Output path escapes target directory: "${filename}".`);
   }
+  assertSafeDestinationFile(resolvedOut);
   return resolvedOut;
+}
+
+/**
+ * Write a Buffer atomically to a validated bare filename inside outDir using an exclusive
+ * non-symlink temp file in the same directory and atomic rename.
+ */
+export function writeFileAtomically(outDir, filename, data, expectedExt) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const finalPath = safeOutputPath(outDir, filename, expectedExt);
+  const canonicalDir = path.dirname(finalPath);
+  const tmpPath = path.join(canonicalDir, `.brand-kit-tmp-${crypto.randomBytes(6).toString('hex')}-${path.basename(finalPath)}`);
+  const oNoFollow = fs.constants.O_NOFOLLOW ?? 0;
+  let fd;
+  try {
+    fd = fs.openSync(tmpPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | oNoFollow, 0o644);
+    fs.writeFileSync(fd, data);
+    fs.closeSync(fd);
+    fd = undefined;
+    assertSafeDestinationFile(finalPath);
+    fs.renameSync(tmpPath, finalPath);
+    return finalPath;
+  } catch (err) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+}
+
+/**
+ * Run an external writer (e.g., Chromium --screenshot / --print-to-pdf, magick, ffmpeg)
+ * against a unique temp file in outDir (preserving file extension) and atomically replace
+ * the validated non-symlink destination file on success.
+ */
+export async function withAtomicOutputFile(outDir, filename, expectedExt, writerFn) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const finalPath = safeOutputPath(outDir, filename, expectedExt);
+  const canonicalDir = path.dirname(finalPath);
+  const tmpPath = path.join(canonicalDir, `.brand-kit-tmp-${crypto.randomBytes(6).toString('hex')}-${path.basename(finalPath)}`);
+  try {
+    await writerFn(tmpPath);
+    const tmpStat = fs.lstatSync(tmpPath);
+    if (tmpStat.isSymbolicLink() || !tmpStat.isFile()) {
+      throw new Error(`Temporary output is not a regular file: "${tmpPath}".`);
+    }
+    assertSafeDestinationFile(finalPath);
+    fs.renameSync(tmpPath, finalPath);
+    return finalPath;
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
 }
 
 /**
@@ -382,15 +457,20 @@ export async function openChromiumPage(chromeBin, { width, height, scale = 1, tr
       });
     }
 
-    async function capturePng(destPath) {
+    async function capturePngBuffer() {
       const shot = await cdp.send('Page.captureScreenshot', {
         format: 'png',
         fromSurface: true,
       });
-      fs.writeFileSync(destPath, Buffer.from(shot.data, 'base64'));
+      return Buffer.from(shot.data, 'base64');
     }
 
-    return { cdp, navigateAndReady, capturePng, close };
+    async function capturePng(destPath) {
+      const buf = await capturePngBuffer();
+      return writeFileAtomically(path.dirname(destPath), path.basename(destPath), buf, '.png');
+    }
+
+    return { cdp, navigateAndReady, capturePng, capturePngBuffer, close };
   } catch (err) {
     await close();
     throw err;

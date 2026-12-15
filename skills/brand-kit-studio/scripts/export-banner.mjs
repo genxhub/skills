@@ -20,6 +20,8 @@ import {
   readPngDimensions,
   relDisplay,
   safeOutputPath,
+  withAtomicOutputFile,
+  writeFileAtomically,
 } from './lib/browser.mjs';
 
 const rawArgs = process.argv.slice(2);
@@ -90,7 +92,7 @@ const jobs = keys.map((spec) => {
     console.error(err.message);
     process.exit(1);
   }
-  return { key, outPng, url: `${fileUrl}?export=${encodeURIComponent(key)}` };
+  return { key, filename: customName, outPng, url: `${fileUrl}?export=${encodeURIComponent(key)}` };
 });
 
 const verified = [];
@@ -106,15 +108,16 @@ if (typeof WebSocket === 'function') {
   try {
     for (const job of jobs) {
       await session.navigateAndReady(job.url);
-      await session.capturePng(job.outPng);
-      const info = readPngDimensions(job.outPng);
+      const pngBuf = await session.capturePngBuffer();
+      const writtenPath = writeFileAtomically(outDir, job.filename, pngBuf, '.png');
+      const info = readPngDimensions(writtenPath);
       if (info.width !== expectedW || info.height !== expectedH) {
         throw new Error(
-          `Dimension mismatch for ${relDisplay(job.outPng)}: expected ${expectedW}x${expectedH}, got ${info.width}x${info.height}`,
+          `Dimension mismatch for ${relDisplay(writtenPath)}: expected ${expectedW}x${expectedH}, got ${info.width}x${info.height}`,
         );
       }
-      verified.push({ file: relDisplay(job.outPng), ...info });
-      console.log(`Exported ${relDisplay(job.outPng)} (${info.width}x${info.height}, ${formatBytes(info.bytes)})`);
+      verified.push({ file: relDisplay(writtenPath), ...info });
+      console.log(`Exported ${relDisplay(writtenPath)} (${info.width}x${info.height}, ${formatBytes(info.bytes)})`);
     }
   } finally {
     await session.close();
@@ -128,28 +131,30 @@ if (typeof WebSocket === 'function') {
   const profile = createTempProfile('brand-kit-banner-');
   try {
     for (const job of jobs) {
-      const chromeArgs = [
-        '--headless=new',
-        `--user-data-dir=${profile.dir}`,
-        '--disable-gpu',
-        '--hide-scrollbars',
-        '--no-first-run',
-        '--no-default-browser-check',
-        `--window-size=${width},${height}`,
-        `--force-device-scale-factor=${scale}`,
-      ];
-      if (transparent) chromeArgs.push('--default-background-color=00000000');
-      chromeArgs.push(`--screenshot=${job.outPng}`, job.url);
-      execFileSync(chromeBin, chromeArgs, { stdio: 'pipe' });
+      const writtenPath = await withAtomicOutputFile(outDir, job.filename, '.png', (tmpPng) => {
+        const chromeArgs = [
+          '--headless=new',
+          `--user-data-dir=${profile.dir}`,
+          '--disable-gpu',
+          '--hide-scrollbars',
+          '--no-first-run',
+          '--no-default-browser-check',
+          `--window-size=${width},${height}`,
+          `--force-device-scale-factor=${scale}`,
+        ];
+        if (transparent) chromeArgs.push('--default-background-color=00000000');
+        chromeArgs.push(`--screenshot=${tmpPng}`, job.url);
+        execFileSync(chromeBin, chromeArgs, { stdio: 'pipe' });
+      });
 
-      const info = readPngDimensions(job.outPng);
+      const info = readPngDimensions(writtenPath);
       if (info.width !== expectedW || info.height !== expectedH) {
         throw new Error(
-          `Dimension mismatch for ${relDisplay(job.outPng)}: expected ${expectedW}x${expectedH}, got ${info.width}x${info.height}`,
+          `Dimension mismatch for ${relDisplay(writtenPath)}: expected ${expectedW}x${expectedH}, got ${info.width}x${info.height}`,
         );
       }
-      verified.push({ file: relDisplay(job.outPng), ...info });
-      console.log(`Exported ${relDisplay(job.outPng)} (${info.width}x${info.height}, ${formatBytes(info.bytes)})`);
+      verified.push({ file: relDisplay(writtenPath), ...info });
+      console.log(`Exported ${relDisplay(writtenPath)} (${info.width}x${info.height}, ${formatBytes(info.bytes)})`);
     }
   } finally {
     profile.cleanup();

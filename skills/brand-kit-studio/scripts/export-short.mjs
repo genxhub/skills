@@ -14,7 +14,15 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { findBinary, findChromium, formatBytes, openChromiumPage, relDisplay } from './lib/browser.mjs';
+import {
+  assertSafeDestinationFile,
+  findBinary,
+  findChromium,
+  formatBytes,
+  openChromiumPage,
+  relDisplay,
+  withAtomicOutputFile,
+} from './lib/browser.mjs';
 
 const rawArgs = process.argv.slice(2);
 const positional = [];
@@ -99,6 +107,12 @@ try {
 }
 
 fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+try {
+  assertSafeDestinationFile(outputPath);
+} catch (err) {
+  console.error(err.message);
+  process.exit(1);
+}
 
 const session = await openChromiumPage(chromeBin, {
   width,
@@ -133,74 +147,76 @@ try {
     `Rendering ${outW}x${outH} · ${durationSec}s @ ${fps}fps (${totalFrames} frames) -> ${relDisplay(outputPath)}`,
   );
 
-  const ffArgs = [
-    '-y',
-    '-f', 'image2pipe',
-    '-vcodec', 'mjpeg',
-    '-r', String(fps),
-    '-i', '-',
-  ];
+  const finalPath = await withAtomicOutputFile(path.dirname(outputPath), path.basename(outputPath), '.mp4', async (tmpMp4) => {
+    const ffArgs = [
+      '-y',
+      '-f', 'image2pipe',
+      '-vcodec', 'mjpeg',
+      '-r', String(fps),
+      '-i', '-',
+    ];
 
-  if (audioPath) {
-    ffArgs.push('-i', audioPath, '-af', 'apad', '-t', String(durationSec));
-  } else {
-    ffArgs.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100', '-t', String(durationSec));
-  }
+    if (audioPath) {
+      ffArgs.push('-i', audioPath, '-af', 'apad', '-t', String(durationSec));
+    } else {
+      ffArgs.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100', '-t', String(durationSec));
+    }
 
-  ffArgs.push(
-    '-shortest',
-    '-c:v', 'libx264',
-    '-preset', 'medium',
-    '-crf', '17',
-    '-pix_fmt', 'yuv420p',
-    '-movflags', '+faststart',
-    '-c:a', 'aac',
-    '-b:a', '128k',
-    outputPath,
-  );
+    ffArgs.push(
+      '-shortest',
+      '-c:v', 'libx264',
+      '-preset', 'medium',
+      '-crf', '17',
+      '-pix_fmt', 'yuv420p',
+      '-movflags', '+faststart',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      tmpMp4,
+    );
 
-  const ffmpeg = spawn(ffmpegBin, ffArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const ffmpeg = spawn(ffmpegBin, ffArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
 
-  let ffErr = '';
-  ffmpeg.stderr.on('data', (d) => {
-    ffErr += d.toString();
+    let ffErr = '';
+    ffmpeg.stderr.on('data', (d) => {
+      ffErr += d.toString();
+    });
+
+    const ffExit = new Promise((resolve, reject) => {
+      ffmpeg.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`ffmpeg exited with code ${code}:\n${ffErr.slice(-1500)}`));
+      });
+    });
+
+    const startMs = Date.now();
+    for (let i = 0; i < totalFrames; i++) {
+      const t = +(i / fps).toFixed(4);
+      await session.cdp.send('Runtime.evaluate', {
+        expression: `window.__setTime(${t});`,
+        returnByValue: true,
+      });
+      const shot = await session.cdp.send('Page.captureScreenshot', {
+        format: 'jpeg',
+        quality: 95,
+        fromSurface: true,
+      });
+      const buf = Buffer.from(shot.data, 'base64');
+      if (!ffmpeg.stdin.write(buf)) {
+        await new Promise((r) => ffmpeg.stdin.once('drain', r));
+      }
+      if ((i + 1) % 150 === 0 || i === totalFrames - 1) {
+        const pct = Math.round(((i + 1) / totalFrames) * 100);
+        const elapsed = ((Date.now() - startMs) / 1000).toFixed(1);
+        console.log(`  Progress: ${pct}% (${i + 1}/${totalFrames} frames, ${elapsed}s)`);
+      }
+    }
+
+    ffmpeg.stdin.end();
+    await ffExit;
   });
 
-  const ffExit = new Promise((resolve, reject) => {
-    ffmpeg.on('close', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`ffmpeg exited with code ${code}:\n${ffErr.slice(-1500)}`));
-    });
-  });
-
-  const startMs = Date.now();
-  for (let i = 0; i < totalFrames; i++) {
-    const t = +(i / fps).toFixed(4);
-    await session.cdp.send('Runtime.evaluate', {
-      expression: `window.__setTime(${t});`,
-      returnByValue: true,
-    });
-    const shot = await session.cdp.send('Page.captureScreenshot', {
-      format: 'jpeg',
-      quality: 95,
-      fromSurface: true,
-    });
-    const buf = Buffer.from(shot.data, 'base64');
-    if (!ffmpeg.stdin.write(buf)) {
-      await new Promise((r) => ffmpeg.stdin.once('drain', r));
-    }
-    if ((i + 1) % 150 === 0 || i === totalFrames - 1) {
-      const pct = Math.round(((i + 1) / totalFrames) * 100);
-      const elapsed = ((Date.now() - startMs) / 1000).toFixed(1);
-      console.log(`  Progress: ${pct}% (${i + 1}/${totalFrames} frames, ${elapsed}s)`);
-    }
-  }
-
-  ffmpeg.stdin.end();
-  await ffExit;
-
-  const stat = fs.statSync(outputPath);
-  console.log(`Done! Exported ${relDisplay(outputPath)} (${outW}x${outH}, ${durationSec}s, ${formatBytes(stat.size)})`);
+  const stat = fs.statSync(finalPath);
+  console.log(`Done! Exported ${relDisplay(finalPath)} (${outW}x${outH}, ${durationSec}s, ${formatBytes(stat.size)})`);
 } finally {
   await session.close();
 }
