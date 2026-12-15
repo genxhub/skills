@@ -183,27 +183,95 @@ try {
       );
 
       const ffmpeg = spawn(ffmpegBin, ffArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
-      ffmpeg.stdin.on('error', () => {});
 
       let ffErr = '';
       ffmpeg.stderr.on('data', (d) => {
         ffErr += d.toString();
       });
 
-      const ffExit = new Promise((resolve, reject) => {
-        ffmpeg.on('error', reject);
-        ffmpeg.on('close', (code) => {
-          if (code === 0) resolve();
-          else reject(new Error(`ffmpeg exited with code ${code}:\n${ffErr.slice(-1500)}`));
+      let encoderError = null;
+      let stdinError = null;
+      let ffClosed = false;
+
+      const ffExit = new Promise((resolve) => {
+        const finish = (err) => {
+          if (ffClosed) return;
+          ffClosed = true;
+          if (err && !encoderError) encoderError = err;
+          resolve(encoderError);
+        };
+        ffmpeg.on('error', (err) => finish(err));
+        ffmpeg.on('close', (code, signal) => {
+          if (code === 0) finish(null);
+          else finish(new Error(`ffmpeg exited with code ${code ?? signal}:\n${ffErr.slice(-1500)}`));
         });
       });
+
+      ffmpeg.stdin.on('error', (err) => {
+        if (!stdinError) stdinError = err;
+      });
+
+      async function writeFrameToFfmpeg(buf) {
+        if (encoderError) throw encoderError;
+        if (stdinError) throw stdinError;
+        if (ffClosed || ffmpeg.stdin.destroyed || ffmpeg.stdin.writableEnded) {
+          throw encoderError || stdinError || new Error('ffmpeg exited before all frames were written');
+        }
+        if (ffmpeg.stdin.write(buf)) {
+          if (encoderError) throw encoderError;
+          if (stdinError) throw stdinError;
+          return;
+        }
+        await new Promise((resolve, reject) => {
+          let settled = false;
+          const cleanup = () => {
+            ffmpeg.stdin.off('drain', onDrain);
+            ffmpeg.stdin.off('error', onError);
+            ffmpeg.stdin.off('close', onClose);
+          };
+          const onDrain = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve();
+          };
+          const onError = (err) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err);
+          };
+          const onClose = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(encoderError || stdinError || new Error('ffmpeg stdin closed during frame write'));
+          };
+          ffmpeg.stdin.once('drain', onDrain);
+          ffmpeg.stdin.once('error', onError);
+          ffmpeg.stdin.once('close', onClose);
+          ffExit.then((encErr) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(encErr || stdinError || new Error('ffmpeg exited before all frames were written'));
+          });
+        });
+        if (encoderError) throw encoderError;
+        if (stdinError) throw stdinError;
+      }
 
       const startMs = Date.now();
       try {
         for (let i = 0; i < totalFrames; i++) {
+          if (encoderError) throw encoderError;
+          if (stdinError) throw stdinError;
+          if (ffClosed) throw new Error('ffmpeg exited before all frames were written');
+
           const t = +(i / fps).toFixed(4);
           const stepRes = await session.cdp.send('Runtime.evaluate', {
             expression: `window.__setTime(${t});`,
+            awaitPromise: true,
             returnByValue: true,
           });
           if (stepRes.exceptionDetails) {
@@ -216,9 +284,7 @@ try {
             fromSurface: true,
           });
           const buf = Buffer.from(shot.data, 'base64');
-          if (!ffmpeg.stdin.write(buf)) {
-            await new Promise((r) => ffmpeg.stdin.once('drain', r));
-          }
+          await writeFrameToFfmpeg(buf);
           if ((i + 1) % 150 === 0 || i === totalFrames - 1) {
             const pct = Math.round(((i + 1) / totalFrames) * 100);
             const elapsed = ((Date.now() - startMs) / 1000).toFixed(1);
@@ -227,13 +293,20 @@ try {
         }
       } catch (err) {
         try { ffmpeg.stdin.destroy(); } catch {}
-        try { ffmpeg.kill('SIGKILL'); } catch {}
-        await ffExit.catch(() => {});
-        throw err;
+        if (err === stdinError && !ffClosed) {
+          await Promise.race([ffExit, new Promise((r) => setTimeout(r, 500))]);
+        }
+        if (!ffClosed) {
+          try { ffmpeg.kill('SIGKILL'); } catch {}
+        }
+        await ffExit;
+        throw err === stdinError && encoderError ? encoderError : err;
       }
 
       ffmpeg.stdin.end();
-      await ffExit;
+      const exitErr = await ffExit;
+      if (exitErr) throw exitErr;
+      if (stdinError) throw stdinError;
     },
     (tmpMp4) => {
       const fd = fs.openSync(tmpMp4, 'r');
