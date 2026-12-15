@@ -162,6 +162,32 @@ export function relDisplay(absPath) {
 }
 
 /**
+ * Resolve a bare output filename strictly inside outDir (blocks path traversal,
+ * directory separators, null bytes, and unexpected file extensions).
+ */
+export function safeOutputPath(outDir, filename, expectedExt) {
+  if (typeof filename !== 'string' || filename.trim().length === 0) {
+    throw new Error('Output filename must be a non-empty string.');
+  }
+  const clean = filename.trim();
+  if (clean.includes('\0') || clean.includes('/') || clean.includes('\\') || clean === '.' || clean === '..' || clean.includes('..')) {
+    throw new Error(`Unsafe output filename "${filename}": must be a bare filename inside the output directory (no path separators or "..").`);
+  }
+  if (path.basename(clean) !== clean) {
+    throw new Error(`Unsafe output filename "${filename}": must not contain path components.`);
+  }
+  if (expectedExt && !clean.toLowerCase().endsWith(expectedExt.toLowerCase())) {
+    throw new Error(`Invalid output filename "${filename}": expected "${expectedExt}" extension.`);
+  }
+  const resolvedDir = path.resolve(outDir);
+  const resolvedOut = path.resolve(resolvedDir, clean);
+  if (!resolvedOut.startsWith(resolvedDir + path.sep)) {
+    throw new Error(`Output path escapes target directory: "${filename}".`);
+  }
+  return resolvedOut;
+}
+
+/**
  * Create an isolated temporary Chromium user-data-dir in os.tmpdir() so headless
  * captures never collide with an open browser profile or restricted home folders.
  */

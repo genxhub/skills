@@ -22,6 +22,7 @@ import {
   openChromiumPage,
   readPngDimensions,
   relDisplay,
+  safeOutputPath,
 } from './lib/browser.mjs';
 
 const rawArgs = process.argv.slice(2);
@@ -71,6 +72,14 @@ const inputPath = path.resolve(inputArg);
 const outDir = path.resolve(outDirArg);
 if (!fs.existsSync(inputPath)) {
   console.error(`Input file not found: ${inputPath}`);
+  process.exit(1);
+}
+
+let pdfPath;
+try {
+  pdfPath = safeOutputPath(outDir, pdfName, '.pdf');
+} catch (err) {
+  console.error(err.message);
   process.exit(1);
 }
 
@@ -202,7 +211,6 @@ ${pagesHtml}
   }
 }
 
-const pdfPath = path.join(outDir, pdfName);
 const magickBin = pdfEngine === 'chrome' ? null : findBinary('magick', 'MAGICK_PATH');
 let usedEngine = 'chrome';
 

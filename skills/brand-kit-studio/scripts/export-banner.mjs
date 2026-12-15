@@ -19,6 +19,7 @@ import {
   openChromiumPage,
   readPngDimensions,
   relDisplay,
+  safeOutputPath,
 } from './lib/browser.mjs';
 
 const rawArgs = process.argv.slice(2);
@@ -82,7 +83,14 @@ const jobs = keys.map((spec) => {
     console.error(`Invalid export spec "${spec}". Use <key> or <key>=<filename.png>.`);
     process.exit(1);
   }
-  return { key, outPng: path.join(outDir, customName), url: `${fileUrl}?export=${encodeURIComponent(key)}` };
+  let outPng;
+  try {
+    outPng = safeOutputPath(outDir, customName, '.png');
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+  return { key, outPng, url: `${fileUrl}?export=${encodeURIComponent(key)}` };
 });
 
 const verified = [];

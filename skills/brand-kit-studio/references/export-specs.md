@@ -2,7 +2,7 @@
 
 Every template in `brand-kit/templates/` follows these exact dimensions, safe zones, and `?export=` contracts so the bundled zero-dependency Node scripts render pixel-verified assets on macOS, Windows, and Linux.
 
-> **Efficiency rule:** Run these scripts directly as CLI commands using `<skillDir>/scripts/...` (shown when this skill was loaded). **Do NOT read the `.mjs` source files and do NOT write custom export wrapper scripts.**
+> **Usage & scope:** The bundled zero-dependency Node.js scripts under `<skillDir>/scripts/` are intended strictly for local, agent-authored HTML templates inside `brand-kit/templates/` (never untrusted third-party HTML). Invoke them directly using the documented CLI commands below instead of writing custom export wrapper scripts. All output filenames must be bare filenames inside the target output directory (path traversal is rejected).
 
 ---
 
