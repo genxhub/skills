@@ -211,9 +211,9 @@ export function safeOutputPath(outDir, filename, expectedExt) {
 
 /**
  * Write a Buffer atomically to a validated bare filename inside outDir using an exclusive
- * non-symlink temp file in the same directory and atomic rename.
+ * non-symlink temp file in the same directory, optional pre-rename validation, and atomic rename.
  */
-export function writeFileAtomically(outDir, filename, data, expectedExt) {
+export function writeFileAtomically(outDir, filename, data, expectedExt, validateFn) {
   fs.mkdirSync(outDir, { recursive: true });
   const finalPath = safeOutputPath(outDir, filename, expectedExt);
   const canonicalDir = path.dirname(finalPath);
@@ -225,6 +225,7 @@ export function writeFileAtomically(outDir, filename, data, expectedExt) {
     fs.writeFileSync(fd, data);
     fs.closeSync(fd);
     fd = undefined;
+    if (validateFn) validateFn(tmpPath);
     assertSafeDestinationFile(finalPath);
     fs.renameSync(tmpPath, finalPath);
     return finalPath;
@@ -239,10 +240,10 @@ export function writeFileAtomically(outDir, filename, data, expectedExt) {
 
 /**
  * Run an external writer (e.g., Chromium --screenshot / --print-to-pdf, magick, ffmpeg)
- * against a unique temp file in outDir (preserving file extension) and atomically replace
- * the validated non-symlink destination file on success.
+ * against a unique temp file in outDir (preserving file extension), optionally validate the
+ * staged file before replacement, and atomically replace the non-symlink destination on success.
  */
-export async function withAtomicOutputFile(outDir, filename, expectedExt, writerFn) {
+export async function withAtomicOutputFile(outDir, filename, expectedExt, writerFn, validateFn) {
   fs.mkdirSync(outDir, { recursive: true });
   const finalPath = safeOutputPath(outDir, filename, expectedExt);
   const canonicalDir = path.dirname(finalPath);
@@ -253,6 +254,7 @@ export async function withAtomicOutputFile(outDir, filename, expectedExt, writer
     if (tmpStat.isSymbolicLink() || !tmpStat.isFile()) {
       throw new Error(`Temporary output is not a regular file: "${tmpPath}".`);
     }
+    if (validateFn) await validateFn(tmpPath);
     assertSafeDestinationFile(finalPath);
     fs.renameSync(tmpPath, finalPath);
     return finalPath;

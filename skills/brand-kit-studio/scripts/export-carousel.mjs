@@ -107,6 +107,16 @@ const expectedW = Math.round(width * scale);
 const expectedH = Math.round(height * scale);
 const pngPaths = [];
 
+function assertExpectedSlidePng(tmpPng, label) {
+  const info = readPngDimensions(tmpPng);
+  if (info.width !== expectedW || info.height !== expectedH) {
+    throw new Error(
+      `Dimension mismatch for ${label}: expected ${expectedW}x${expectedH}, got ${info.width}x${info.height}`,
+    );
+  }
+  return info;
+}
+
 if (typeof WebSocket === 'function') {
   const session = await openChromiumPage(chromeBin, {
     width,
@@ -120,13 +130,10 @@ if (typeof WebSocket === 'function') {
       const slideFilename = `slide-${num}.png`;
       await session.navigateAndReady(`${fileUrl}?export=${i}`);
       const pngBuf = await session.capturePngBuffer();
-      const outPng = writeFileAtomically(outDir, slideFilename, pngBuf, '.png');
-      const info = readPngDimensions(outPng);
-      if (info.width !== expectedW || info.height !== expectedH) {
-        throw new Error(
-          `Dimension mismatch for ${relDisplay(outPng)}: expected ${expectedW}x${expectedH}, got ${info.width}x${info.height}`,
-        );
-      }
+      let info;
+      const outPng = writeFileAtomically(outDir, slideFilename, pngBuf, '.png', (tmpPng) => {
+        info = assertExpectedSlidePng(tmpPng, slideFilename);
+      });
       pngPaths.push(outPng);
       console.log(`Exported ${relDisplay(outPng)} (${info.width}x${info.height}, ${formatBytes(info.bytes)})`);
     }
@@ -139,30 +146,33 @@ if (typeof WebSocket === 'function') {
     for (let i = 1; i <= slideCount; i++) {
       const num = String(i).padStart(2, '0');
       const slideFilename = `slide-${num}.png`;
-      const outPng = await withAtomicOutputFile(outDir, slideFilename, '.png', (tmpPng) => {
-        execFileSync(
-          chromeBin,
-          [
-            '--headless=new',
-            `--user-data-dir=${profile.dir}`,
-            '--disable-gpu',
-            '--hide-scrollbars',
-            '--no-first-run',
-            '--no-default-browser-check',
-            `--window-size=${width},${height}`,
-            `--force-device-scale-factor=${scale}`,
-            `--screenshot=${tmpPng}`,
-            `${fileUrl}?export=${i}`,
-          ],
-          { stdio: 'pipe' },
-        );
-      });
-      const info = readPngDimensions(outPng);
-      if (info.width !== expectedW || info.height !== expectedH) {
-        throw new Error(
-          `Dimension mismatch for ${relDisplay(outPng)}: expected ${expectedW}x${expectedH}, got ${info.width}x${info.height}`,
-        );
-      }
+      let info;
+      const outPng = await withAtomicOutputFile(
+        outDir,
+        slideFilename,
+        '.png',
+        (tmpPng) => {
+          execFileSync(
+            chromeBin,
+            [
+              '--headless=new',
+              `--user-data-dir=${profile.dir}`,
+              '--disable-gpu',
+              '--hide-scrollbars',
+              '--no-first-run',
+              '--no-default-browser-check',
+              `--window-size=${width},${height}`,
+              `--force-device-scale-factor=${scale}`,
+              `--screenshot=${tmpPng}`,
+              `${fileUrl}?export=${i}`,
+            ],
+            { stdio: 'pipe' },
+          );
+        },
+        (tmpPng) => {
+          info = assertExpectedSlidePng(tmpPng, slideFilename);
+        },
+      );
       pngPaths.push(outPng);
       console.log(`Exported ${relDisplay(outPng)} (${info.width}x${info.height}, ${formatBytes(info.bytes)})`);
     }
@@ -224,26 +234,41 @@ if (pdfEngine === 'magick' && !magickBin) {
   process.exit(1);
 }
 
+let pdfByteLength = 0;
+function assertValidPdf(tmpPdf) {
+  const buf = fs.readFileSync(tmpPdf);
+  if (buf.length < 5 || !buf.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
+    throw new Error(`Generated PDF failed header check: ${pdfName}`);
+  }
+  pdfByteLength = buf.length;
+}
+
 if (magickBin && pdfEngine !== 'chrome') {
-  pdfPath = await withAtomicOutputFile(outDir, pdfName, '.pdf', (tmpPdf) => {
-    execFileSync(magickBin, [...pngPaths, '-density', '150', tmpPdf], { stdio: 'pipe' });
-  });
+  pdfPath = await withAtomicOutputFile(
+    outDir,
+    pdfName,
+    '.pdf',
+    (tmpPdf) => {
+      execFileSync(magickBin, [...pngPaths, '-density', '150', tmpPdf], { stdio: 'pipe' });
+    },
+    assertValidPdf,
+  );
   usedEngine = 'magick';
 } else {
-  pdfPath = await withAtomicOutputFile(outDir, pdfName, '.pdf', (tmpPdf) => {
-    buildPdfWithChrome(pngPaths, tmpPdf, expectedW, expectedH);
-  });
+  pdfPath = await withAtomicOutputFile(
+    outDir,
+    pdfName,
+    '.pdf',
+    (tmpPdf) => {
+      buildPdfWithChrome(pngPaths, tmpPdf, expectedW, expectedH);
+    },
+    assertValidPdf,
+  );
   usedEngine = 'chrome';
 }
 
-const pdfBuf = fs.readFileSync(pdfPath);
-if (!pdfBuf.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
-  console.error(`Generated PDF failed header check: ${relDisplay(pdfPath)}`);
-  process.exit(1);
-}
-
 console.log(
-  `Exported ${relDisplay(pdfPath)} (${slideCount} pages, ${formatBytes(pdfBuf.length)}, engine: ${usedEngine})`,
+  `Exported ${relDisplay(pdfPath)} (${slideCount} pages, ${formatBytes(pdfByteLength)}, engine: ${usedEngine})`,
 );
 console.log(`\nVerified ${pngPaths.length} slides at ${expectedW}x${expectedH} + swipeable LinkedIn PDF.`);
 process.exit(0);
